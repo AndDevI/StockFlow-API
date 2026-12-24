@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  build-and-test:
+    name: Build e testes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Instalar SDK do global.json (actions/setup-dotnet v6.1.0)
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+
+      - name: Restaurar pacotes
+        run: dotnet restore StockFlow.sln
+
+      - name: Restaurar ferramentas
+        run: dotnet tool restore
+
+      - name: Compilar em Release
+        run: dotnet build StockFlow.sln --configuration Release --no-restore
+
+      - name: Testes unitários
+        run: >-
+          dotnet test tests/StockFlow.UnitTests/StockFlow.UnitTests.csproj
+          --configuration Release
+          --no-build
+          --results-directory TestResults/unit
+          --logger "trx;LogFileName=unit-tests.trx"
+          --blame-hang
+          --blame-hang-timeout 3m
+          --blame-hang-dump-type none
+          -- RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Gerar senha efêmera do SQL Server
+        run: |
+          password="Aa1!$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "MSSQL_SA_PASSWORD=$password" >> "$GITHUB_ENV"
+
+      - name: Iniciar SQL Server de testes
+        timeout-minutes: 5
+        run: docker compose up --detach --wait --wait-timeout 180 sqlserver
+
+      - name: Verificar migrations pendentes no modelo
+        run: >-
+          dotnet ef migrations has-pending-model-changes
+          --project src/StockFlow.Infrastructure
+          --startup-project src/StockFlow.Api
+          --configuration Release
+          --no-build
+
+      - name: Aplicar migrations
+        timeout-minutes: 5
+        env:
+          ConnectionStrings__DefaultConnection: Server=127.0.0.1,1433;Database=StockFlow_Tests;User Id=sa;Password=${{ env.MSSQL_SA_PASSWORD }};Encrypt=True;TrustServerCertificate=True;Connect Timeout=5
+        run: >-
+          dotnet ef database update
+          --project src/StockFlow.Infrastructure
+          --startup-project src/StockFlow.Api
+          --configuration Release
+          --no-build
+
+      - name: Testes de integração
+        timeout-minutes: 10
+        env:
+          ConnectionStrings__TestConnection: Server=127.0.0.1,1433;Database=StockFlow_Tests;User Id=sa;Password=${{ env.MSSQL_SA_PASSWORD }};Encrypt=True;TrustServerCertificate=True;Connect Timeout=5
+        run: >-
+          dotnet test tests/StockFlow.IntegrationTests/StockFlow.IntegrationTests.csproj
+          --configuration Release
+          --no-build
+          --results-directory TestResults/integration
+          --logger "trx;LogFileName=integration-tests.trx"
+          --blame-hang
+          --blame-hang-timeout 3m
+          --blame-hang-dump-type none
+          -- RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Registrar logs do SQL Server em caso de falha
+        if: failure() && env.MSSQL_SA_PASSWORD != ''
+        run: docker compose logs --no-color sqlserver
+
+      - name: Publicar resultados dos testes (actions/upload-artifact v7.0.2)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-results
+          path: TestResults/**/*.trx
+          if-no-files-found: warn
+          retention-days: 7
